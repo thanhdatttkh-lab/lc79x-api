@@ -9,103 +9,111 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 const PYTHON_WORKER_URL = process.env.PYTHON_WORKER_URL || 'http://127.0.0.1:8000';
 
-let globalState = {
-    currentSession: 385515,
-    history: ["TAI", "XIU", "TAI", "XIU", "TAI", "XIU"],
-    balance: 1000000,
-    isRunning: false,
-    baseBet: 10000,
-    currentBet: 10000,
-    consecutiveLosses: 0,
-    maxLossStreak: 3,
-    stopWinAmount: 500000,
-    initialBalance: 1000000
+// CẤU HÌNH API LC79X
+const LC79_API_BASE = 'https://wtx.tele68.com'; 
+const LOGIN_URL = `${LC79_API_BASE}/v1/user/login`; // Endpoint Login (Cần kiểm tra lại qua Network)
+const ENDPOINTS = {
+    TX: `${LC79_API_BASE}/v1/tx/lite-sessions?cp=R&cl=R&pf=web&at=`
 };
 
-app.get('/', (req, res) => {
-    res.send('LC79X Gateway is running!');
+let globalState = {
+    currentSession: 0,
+    history: [],
+    isRunning: false,
+    accessToken: null, // Lưu Token động sau khi login
+    username: null
+};
+
+// HÀM ĐĂNG NHẬP TỰ ĐỘNG (Lấy Token)
+async function loginToLC79(username, password) {
+    try {
+        console.log(`[AUTH] Đang đăng nhập cho tài khoản: ${username}...`);
+        // Lưu ý: Payload cần điều chỉnh theo đúng cấu trúc API của LC79X
+        const response = await axios.post(LOGIN_URL, {
+            username: username,
+            password: password,
+            // Có thể cần thêm captcha, deviceId tùy vào web
+        }, {
+            headers: { 'Content-Type': 'application/json' },
+            timeout: 5000
+        });
+
+        if (response.data && response.data.accessToken) {
+            globalState.accessToken = response.data.accessToken;
+            globalState.username = username;
+            console.log("[AUTH] Đăng nhập thành công. Đã lấy Token.");
+            return true;
+        }
+        throw new Error("Sai tài khoản hoặc mật khẩu");
+    } catch (error) {
+        console.error("[AUTH] Lỗi đăng nhập:", error.response ? error.response.data : error.message);
+        return false;
+    }
+}
+
+// API cho phép Frontend gửi Tài khoản/Mật khẩu lên
+app.post('/api/login', async (req, res) => {
+    const { username, password } = req.body;
+    if (!username || !password) return res.status(400).json({ error: "Thiếu thông tin" });
+
+    const success = await loginToLC79(username, password);
+    if (success) {
+        res.json({ success: true, message: "Đăng nhập thành công" });
+    } else {
+        res.status(401).json({ success: false, message: "Sai tài khoản hoặc lỗi kết nối" });
+    }
 });
 
+// Hàm lấy dữ liệu thật (Sử dụng Token động)
+async function fetchRealData() {
+    if (!globalState.accessToken) return; // Chưa login thì bỏ qua
+
+    try {
+        const response = await axios.get(ENDPOINTS.TX + globalState.accessToken, {
+            headers: { 
+                'Accept': 'application/json',
+                'Authorization': `Bearer ${globalState.accessToken}`
+            },
+            timeout: 5000
+        });
+
+        if (response.data && response.data.list) {
+            const list = response.data.list;
+            globalState.currentSession = list[0].id;
+            
+            globalState.history = list.slice(0, 50).map(item => ({
+                session: item.id,
+                dices: item.dices,
+                total: item.dices.reduce((a, b) => a + b, 0),
+                raw: item.resultTruyenThong,
+                prediction: item.resultTruyenThong, 
+                evalStatus: 'pending'
+            }));
+        }
+    } catch (error) {
+        if (error.response && error.response.status === 401) {
+            console.log("[AUTH] Token hết hạn. Vui lòng đăng nhập lại.");
+            globalState.accessToken = null;
+        }
+    }
+}
+
+setInterval(fetchRealData, 3000);
+
+// Các API cũ giữ nguyên
 app.get('/api/status', (req, res) => {
     res.json({ status: 'ok', data: globalState });
 });
 
-app.post('/api/toggle', (req, res) => {
-    globalState.isRunning = !globalState.isRunning;
-    if (globalState.isRunning) {
-        globalState.currentBet = globalState.baseBet;
-        globalState.consecutiveLosses = 0;
-        globalState.initialBalance = globalState.balance;
-    }
-    res.json({ success: true, isRunning: globalState.isRunning });
-});
-
-app.post('/api/auto-bet', async (req, res) => {
-    if (!globalState.isRunning) return res.json({ message: "Tool đang tắt" });
-
-    const profit = globalState.balance - globalState.initialBalance;
-    if (profit >= globalState.stopWinAmount) {
-        globalState.isRunning = false;
-        return res.json({ message: "Đạt mục tiêu Stop Win. Đã dừng." });
-    }
-    if (globalState.consecutiveLosses >= globalState.maxLossStreak) {
-        globalState.isRunning = false;
-        return res.json({ message: `Thua liên tiếp ${globalState.maxLossStreak} tay. Đã dừng.` });
-    }
-
+app.post('/api/analyze', async (req, res) => {
     try {
         const analyzeRes = await axios.post(`${PYTHON_WORKER_URL}/analyze`, {
-            history: globalState.history.slice(0, 6)
+            history: globalState.history.slice(0, 6).map(h => h.raw)
         });
-
-        const { prediction, confidence, pattern } = analyzeRes.data;
-
-        if (prediction === "SKIP" || confidence < 60) {
-            return res.json({ message: "Tín hiệu yếu. Bỏ qua.", pattern });
-        }
-
-        const nextSession = globalState.currentSession + 1;
-        const betAmount = globalState.currentBet;
-
-        const betRes = await axios.post(`${PYTHON_WORKER_URL}/execute-bet`, {
-            session: nextSession,
-            amount: betAmount,
-            type: prediction
-        }, { timeout: 5000 });
-
-        globalState.balance -= betAmount;
-        globalState.currentSession = nextSession;
-        
-        res.json({ 
-            success: true, 
-            action: `Đặt ${prediction} phiên ${nextSession} - ${betAmount}đ`,
-            pattern,
-            workerData: betRes.data
-        });
-
+        res.json(analyzeRes.data);
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ error: error.message });
     }
-});
-
-app.post('/api/update-result', (req, res) => {
-    const { result } = req.body;
-    
-    globalState.history.unshift(result);
-    if (globalState.history.length > 50) globalState.history.pop();
-
-    const isWin = false;
-
-    if (isWin) {
-        globalState.consecutiveLosses = 0;
-        globalState.currentBet = globalState.baseBet;
-        globalState.balance += (globalState.currentBet * 1.98);
-    } else {
-        globalState.consecutiveLosses++;
-        globalState.currentBet = globalState.currentBet * 2.2;
-    }
-
-    res.json({ success: true, state: globalState });
 });
 
 app.listen(PORT, () => console.log(`Gateway running on port ${PORT}`));
